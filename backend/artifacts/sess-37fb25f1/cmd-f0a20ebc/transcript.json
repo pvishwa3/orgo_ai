@@ -1,0 +1,26 @@
+{
+  "session_id": "sess-37fb25f1",
+  "command_id": "cmd-f0a20ebc",
+  "instruction": "Click the Start button in the bottom-left corner of the screen. When the Start menu opens, look for 'Windows Accessories' or 'Accessories' folder and click on it. Then look for 'Notepad' in the expanded menu and click on it. Once Notepad opens, click in the white text area to place the cursor there.",
+  "steps": [
+    {
+      "n": 1,
+      "action": "type",
+      "params": {
+        "text": "Click the Start button in the bottom-left corner of the screen. When the Start menu opens, look for 'Windows Accessories' or 'Accessories' folder and click on it. Then look for 'Notepad' in the expanded menu and click on it. Once Notepad opens, click in the white text area to place the cursor there."
+      },
+      "screenshot_path": "artifacts/sess-37fb25f1/cmd-f0a20ebc/step_001.png",
+      "latency_ms": 6388,
+      "ts": "2025-10-14T20:12:35Z"
+    },
+    {
+      "n": 2,
+      "action": "screenshot",
+      "params": {},
+      "screenshot_path": "artifacts/sess-37fb25f1/cmd-f0a20ebc/step_002.png",
+      "latency_ms": 48,
+      "ts": "2025-10-14T20:12:35Z"
+    }
+  ],
+  "started_at": "2025-10-14T20:12:28Z"
+}

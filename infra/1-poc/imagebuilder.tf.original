@@ -1,0 +1,547 @@
+# Parent Windows image (Server 2019 instead of 2022 - better SSM compatibility)
+data "aws_ssm_parameter" "parent_win_ami" {
+  name = "/aws/service/ami-windows-latest/Windows_Server-2019-English-Full-Base"
+}
+
+# Split into smaller components due to 16KB AWS limit
+
+# Component 1: Python Installation
+resource "aws_imagebuilder_component" "python_install" {
+  count                 = local.use_override_ami ? 0 : 1
+  name                  = "${var.project}-python-install"
+  platform              = "Windows"
+  version               = "1.0.1"
+
+  data = <<-COMP
+  name: PythonInstall
+  description: Install Python 3.11.9 and packages
+  schemaVersion: 1.0
+  phases:
+    - name: build
+      steps:
+        - name: EnableScriptExecution
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - Set-ExecutionPolicy Bypass -Scope Process -Force
+
+        - name: InstallPython
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Starting Python 3.11.9 installation...'"
+              - "$pythonUrl = 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-amd64.exe'"
+              - "$pythonInstaller = 'C:\\python-installer.exe'"
+              - "Write-Host 'Downloading Python installer...'"
+              - "Invoke-WebRequest -Uri $pythonUrl -OutFile $pythonInstaller"
+              - "Write-Host 'Installing Python silently...'"
+              - "Start-Process -FilePath $pythonInstaller -ArgumentList '/quiet', 'InstallAllUsers=1', 'PrependPath=1', 'Include_test=0' -Wait"
+              - "Write-Host 'Python installation completed'"
+              - "Remove-Item $pythonInstaller -Force"
+
+        - name: InstallPackages
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Installing Python packages...'"
+              - "& 'C:\\Program Files\\Python311\\python.exe' -m pip install --upgrade pip"
+              - "& 'C:\\Program Files\\Python311\\python.exe' -m pip install flask waitress pyautogui mss pillow numpy"
+              - "Write-Host 'Package installation completed'"
+  COMP
+}
+
+# Component 2: RobotUser and Agent Setup
+resource "aws_imagebuilder_component" "robotuser_agent" {
+  count                 = local.use_override_ami ? 0 : 1
+  name                  = "${var.project}-robotuser-agent"
+  platform              = "Windows"
+  version               = "1.0.1"
+
+  data = <<-COMP
+  name: DesktopBootstrap
+  description: Setup RobotUser auto-login, Python, and agent
+  schemaVersion: 1.0
+  phases:
+    - name: build
+      steps:
+        - name: EnableScriptExecution
+          action: ExecutePowerShell
+          inputs: { commands: [ "Set-ExecutionPolicy Bypass -Scope Process -Force" ] }
+
+        - name: InstallPython
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Installing Python 3.11.9...'"
+              - "New-Item -ItemType Directory -Force -Path 'C:\\temp'"
+              - "$pythonUrl = 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-amd64.exe'"
+              - "$installer = 'C:\\temp\\python.exe'"
+              - "Invoke-WebRequest -Uri $pythonUrl -OutFile $installer -UseBasicParsing -TimeoutSec 600"
+              - "Start-Process $installer -ArgumentList '/quiet InstallAllUsers=1 PrependPath=1 Include_test=0' -Wait"
+              - "Start-Sleep -Seconds 60"
+              - "Remove-Item $installer -Force -ErrorAction SilentlyContinue"
+              - "Write-Host 'Python installation completed'"
+
+        - name: InstallPythonPackages
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Installing Python packages...'"
+              - "& 'C:\\Program Files\\Python311\\python.exe' -m pip install --upgrade pip"
+              - "& 'C:\\Program Files\\Python311\\python.exe' -m pip install flask waitress pyautogui mss pillow numpy"
+              - "Write-Host 'Python packages installed'"
+
+        - name: CreateAgentSetup
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Creating agent directory and full agent code...'"
+              - "New-Item -ItemType Directory -Force -Path 'C:\\agent'"
+              - "$agentCode = @'"
+              - "from flask import Flask, request, send_file, jsonify, Response"
+              - "import pyautogui"
+              - "import mss, io, time"
+              - "from PIL import Image"
+              - ""
+              - "app = Flask(__name__)"
+              - "pyautogui.FAILSAFE = False  # set True if you want mouse to corner to abort"
+              - ""
+              - "# ------------ helpers ------------"
+              - "def screen_size():"
+              - "    w, h = pyautogui.size()"
+              - "    return int(w), int(h)"
+              - ""
+              - "def clamp_xy(x, y):"
+              - "    w, h = screen_size()"
+              - "    return max(0, min(int(x), w-1)), max(0, min(int(y), h-1))"
+              - ""
+              - "def as_int(d, key, default=None, required=False):"
+              - "    if required and key not in d:"
+              - "        raise ValueError(f\"missing required field '{key}'\")"
+              - "    if key not in d:"
+              - "        return default"
+              - "    return int(d[key])"
+              - ""
+              - "def as_float(d, key, default=None):"
+              - "    return float(d.get(key, default))"
+              - ""
+              - "# ---- Named shortcuts (convenience) ----"
+              - "SHORTCUTS = {"
+              - "    # Editing"
+              - "    \"select_all\": [\"ctrl\", \"a\"],"
+              - "    \"copy\":       [\"ctrl\", \"c\"],"
+              - "    \"paste\":      [\"ctrl\", \"v\"],"
+              - "    \"cut\":        [\"ctrl\", \"x\"],"
+              - "    \"undo\":       [\"ctrl\", \"z\"],"
+              - "    \"redo\":       [\"ctrl\", \"y\"],"
+              - "    \"save\":       [\"ctrl\", \"s\"],"
+              - "    \"find\":       [\"ctrl\", \"f\"],"
+              - ""
+              - "    # Tabs & windows"
+              - "    \"new_tab\":    [\"ctrl\", \"t\"],"
+              - "    \"close_tab\":  [\"ctrl\", \"w\"],"
+              - "    \"task_view\":  [\"win\", \"tab\"],"
+              - "    \"show_desktop\":[\"win\", \"d\"],"
+              - "    \"switch_app\": [\"alt\", \"tab\"],"
+              - ""
+              - "    # Browser zoom"
+              - "    \"zoom_in\":    [\"ctrl\", \"+\"],"
+              - "    \"zoom_out\":   [\"ctrl\", \"-\"],"
+              - "    \"zoom_reset\": [\"ctrl\", \"0\"],"
+              - ""
+              - "    # OS / tools"
+              - "    \"run_dialog\": [\"win\", \"r\"],"
+              - "    \"snip\":       [\"win\", \"shift\", \"s\"],"
+              - "    \"printscreen\":[\"printscreen\"],"
+              - "}"
+              - ""
+              - "# ------------ basic endpoints ------------"
+              - "@app.get(\"/health\")"
+              - "def health():"
+              - "    return jsonify(status=\"ok\"), 200"
+              - ""
+              - "@app.get(\"/screen\")"
+              - "def screen():"
+              - "    w, h = screen_size()"
+              - "    return jsonify(width=w, height=h)"
+              - ""
+              - "# GET /screenshot[?x=..&y=..&w=..&h=..]"
+              - "@app.get(\"/screenshot\")"
+              - "def screenshot():"
+              - "    try:"
+              - "        x = request.args.get(\"x\", type=int)"
+              - "        y = request.args.get(\"y\", type=int)"
+              - "        w = request.args.get(\"w\", type=int)"
+              - "        h = request.args.get(\"h\", type=int)"
+              - ""
+              - "        with mss.mss() as sct:"
+              - "            if all(v is not None for v in (x, y, w, h)):"
+              - "                # region capture"
+              - "                left, top = clamp_xy(x, y)"
+              - "                mon = {\"left\": left, \"top\": top, \"width\": max(1, int(w)), \"height\": max(1, int(h))}"
+              - "                img = sct.grab(mon)"
+              - "            else:"
+              - "                # full primary monitor"
+              - "                mon = sct.monitors[1]"
+              - "                img = sct.grab(mon)"
+              - ""
+              - "            im = Image.frombytes(\"RGB\", img.size, img.rgb)"
+              - "            buf = io.BytesIO()"
+              - "            im.save(buf, format=\"PNG\")"
+              - "            buf.seek(0)"
+              - "            return send_file(buf, mimetype=\"image/png\")"
+              - "    except Exception as e:"
+              - "        return jsonify(ok=False, error=str(e)), 500"
+              - ""
+              - "# ------------ mouse ------------"
+              - "@app.post(\"/move\")"
+              - "def move():"
+              - "    try:"
+              - "        j = request.get_json(force=True) or {}"
+              - "        x = as_int(j, \"x\", required=True)"
+              - "        y = as_int(j, \"y\", required=True)"
+              - "        duration = as_float(j, \"duration\", 0.0)"
+              - "        x, y = clamp_xy(x, y)"
+              - "        pyautogui.moveTo(x, y, duration=duration)"
+              - "        return jsonify(ok=True, x=x, y=y, duration=duration)"
+              - "    except Exception as e:"
+              - "        return jsonify(ok=False, error=str(e)), 400"
+              - ""
+              - "@app.post(\"/click\")"
+              - "def click():"
+              - "    try:"
+              - "        j = request.get_json(force=True) or {}"
+              - "        x = as_int(j, \"x\", required=True)"
+              - "        y = as_int(j, \"y\", required=True)"
+              - "        button = j.get(\"button\", \"left\")"
+              - "        clicks = as_int(j, \"clicks\", 1)"
+              - "        interval = as_float(j, \"interval\", 0.0)"
+              - "        duration = as_float(j, \"duration\", 0.0)"
+              - "        x, y = clamp_xy(x, y)"
+              - "        pyautogui.moveTo(x, y, duration=duration)"
+              - "        pyautogui.click(x=x, y=y, clicks=clicks, interval=interval, button=button)"
+              - "        return jsonify(ok=True, x=x, y=y, button=button, clicks=clicks)"
+              - "    except Exception as e:"
+              - "        return jsonify(ok=False, error=str(e)), 400"
+              - ""
+              - "@app.post(\"/doubleclick\")"
+              - "def doubleclick():"
+              - "    try:"
+              - "        j = request.get_json(force=True) or {}"
+              - "        x = as_int(j, \"x\", required=True)"
+              - "        y = as_int(j, \"y\", required=True)"
+              - "        duration = as_float(j, \"duration\", 0.0)"
+              - "        x, y = clamp_xy(x, y)"
+              - "        pyautogui.moveTo(x, y, duration=duration)"
+              - "        pyautogui.doubleClick(x=x, y=y)"
+              - "        return jsonify(ok=True, x=x, y=y)"
+              - "    except Exception as e:"
+              - "        return jsonify(ok=False, error=str(e)), 400"
+              - ""
+              - "# ------------ keyboard ------------"
+              - "@app.post(\"/type\")"
+              - "def type_text():"
+              - "    try:"
+              - "        j = request.get_json(force=True) or {}"
+              - "        text = j.get(\"text\", \"\")"
+              - "        if not text:"
+              - "            return jsonify(ok=False, error=\"text is required\"), 400"
+              - "        interval = as_float(j, \"interval\", 0.02)"
+              - "        pyautogui.write(text, interval=interval)"
+              - "        return jsonify(ok=True, typed=len(text), interval=interval)"
+              - "    except Exception as e:"
+              - "        return jsonify(ok=False, error=str(e)), 400"
+              - ""
+              - "@app.post(\"/key\")"
+              - "def key_press():"
+              - "    try:"
+              - "        j = request.get_json(force=True) or {}"
+              - "        key = j.get(\"key\")"
+              - "        if not key:"
+              - "            return jsonify(ok=False, error=\"key is required\"), 400"
+              - "        pyautogui.press(key)"
+              - "        return jsonify(ok=True, key=key)"
+              - "    except Exception as e:"
+              - "        return jsonify(ok=False, error=str(e)), 400"
+              - ""
+              - "@app.post(\"/hotkey\")"
+              - "def hotkey():"
+              - "    try:"
+              - "        j = request.get_json(force=True) or {}"
+              - "        keys = j.get(\"keys\")"
+              - "        if not keys or not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):"
+              - "            return jsonify(ok=False, error=\"keys (list[str]) is required\"), 400"
+              - "        pyautogui.hotkey(*keys)"
+              - "        return jsonify(ok=True, keys=keys)"
+              - "    except Exception as e:"
+              - "        return jsonify(ok=False, error=str(e)), 400"
+              - ""
+              - "@app.get(\"/shortcuts\")"
+              - "def list_shortcuts():"
+              - "    return jsonify(available=sorted(SHORTCUTS.keys()))"
+              - ""
+              - "@app.post(\"/shortcut\")"
+              - "def run_shortcut():"
+              - "    try:"
+              - "        j = request.get_json(force=True) or {}"
+              - "        if \"name\" in j:"
+              - "            name = j[\"name\"]"
+              - "            keys = SHORTCUTS.get(name)"
+              - "            if not keys:"
+              - "                return jsonify(ok=False, error=f\"unknown shortcut '{name}'\"), 400"
+              - "        elif \"keys\" in j and isinstance(j[\"keys\"], list):"
+              - "            keys = j[\"keys\"]"
+              - "        else:"
+              - "            return jsonify(ok=False, error=\"provide 'name' or 'keys' (list)\"), 400"
+              - "        pyautogui.hotkey(*keys)"
+              - "        return jsonify(ok=True, keys=keys)"
+              - "    except Exception as e:"
+              - "        return jsonify(ok=False, error=str(e)), 400"
+              - ""
+              - "# ------------ utility ------------"
+              - "@app.post(\"/sleep\")"
+              - "def sleep_ms():"
+              - "    try:"
+              - "        j = request.get_json(force=True) or {}"
+              - "        ms = as_int(j, \"ms\", 200)"
+              - "        time.sleep(ms/1000.0)"
+              - "        return jsonify(ok=True, ms=ms)"
+              - "    except Exception as e:"
+              - "        return jsonify(ok=False, error=str(e)), 400"
+              - ""
+              - "# ------------ main ------------"
+              - "if __name__ == \"__main__\":"
+              - "    # Bind to loopback only. Use SSM port-forward to access remotely."
+              - "    from waitress import serve"
+              - "    serve(app, host=\"127.0.0.1\", port=8000, threads=8)"
+              - "'@"
+              - "Set-Content -Path 'C:\\agent\\agent.py' -Value $agentCode -Encoding UTF8"
+              - "Write-Host 'Agent code created'"
+
+        - name: CreateRobotUser
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "$pass = ConvertTo-SecureString 'RobotPassword123!' -AsPlainText -Force"
+              - "New-LocalUser -Name 'RobotUser' -Password $pass -FullName 'Robot' -Description 'Automation'"
+              - "Add-LocalGroupMember -Group 'Administrators' -Member 'RobotUser'"
+              - "Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'RobotUser'"
+
+        - name: EnableAutoLogon
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "$key = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'"
+              - "Set-ItemProperty $key 'AutoAdminLogon' -Value '1' -Type String"
+              - "Set-ItemProperty $key 'DefaultUserName' -Value 'RobotUser' -Type String"
+              - "Set-ItemProperty $key 'DefaultPassword' -Value 'RobotPassword123!' -Type String"
+              - "Set-ItemProperty $key 'DefaultDomainName' -Value '.' -Type String"
+              - "Set-ItemProperty $key 'ForceAutoLogon' -Value '1' -Type String"
+              - "Set-ItemProperty $key 'AutoLogonCount' -Value '999999' -Type DWord"
+
+        - name: ComprehensiveValidation
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host '=== COMPREHENSIVE AMI VALIDATION ===''"
+              - "Write-Host 'This validation will FAIL the build if any component is broken'"
+              - ""
+              - "# Test 1: Python Installation"
+              - "Write-Host 'Test 1: Python Installation...'"
+              - "if (!(Test-Path 'C:\\Program Files\\Python311\\python.exe')) { throw 'FAIL: Python executable not found' }"
+              - "$pythonVersion = & 'C:\\Program Files\\Python311\\python.exe' --version 2>&1"
+              - "if ($LASTEXITCODE -ne 0) { throw 'FAIL: Python not working' }"
+              - "Write-Host \"✓ Python: $pythonVersion\""
+              - ""
+              - "# Test 2: Required Python Packages"
+              - "Write-Host 'Test 2: Python Packages...'"
+              - "try {"
+              - "  $result = & 'C:\\Program Files\\Python311\\python.exe' -c 'import flask, pyautogui, mss, waitress, PIL; print(\"SUCCESS\")' 2>&1"
+              - "  if ($LASTEXITCODE -ne 0) { throw \"Package import failed: $result\" }"
+              - "  Write-Host '✓ All required packages imported successfully'"
+              - "} catch { throw \"FAIL: Python packages - $_\" }"
+              - ""
+              - "# Test 3: Agent File"
+              - "Write-Host 'Test 3: Agent File...'"
+              - "if (!(Test-Path 'C:\\agent\\agent.py')) { throw 'FAIL: Agent file not found' }"
+              - "$agentSize = (Get-ChildItem 'C:\\agent\\agent.py').Length"
+              - "if ($agentSize -lt 1000) { throw 'FAIL: Agent file too small' }"
+              - "Write-Host \"✓ Agent file exists: $agentSize bytes\""
+              - ""
+              - "# Test 4: RobotUser Creation"
+              - "Write-Host 'Test 4: RobotUser...'"
+              - "$robotUser = Get-LocalUser -Name 'RobotUser' -ErrorAction SilentlyContinue"
+              - "if (!$robotUser) { throw 'FAIL: RobotUser not created' }"
+              - "if (!$robotUser.Enabled) { throw 'FAIL: RobotUser is disabled' }"
+              - "$adminMember = Get-LocalGroupMember -Group 'Administrators' -Member 'RobotUser' -ErrorAction SilentlyContinue"
+              - "if (!$adminMember) { throw 'FAIL: RobotUser not in Administrators group' }"
+              - "Write-Host '✓ RobotUser created and configured properly'"
+              - ""
+              - "# Test 5: Auto-Login Configuration"
+              - "Write-Host 'Test 5: Auto-Login Configuration...'"
+              - "$key = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'"
+              - "$autoLogon = Get-ItemProperty $key -Name 'AutoAdminLogon' -ErrorAction SilentlyContinue"
+              - "if (!$autoLogon -or $autoLogon.AutoAdminLogon -ne '1') { throw 'FAIL: AutoAdminLogon not enabled' }"
+              - "$userName = Get-ItemProperty $key -Name 'DefaultUserName' -ErrorAction SilentlyContinue"
+              - "if (!$userName -or $userName.DefaultUserName -ne 'RobotUser') { throw 'FAIL: DefaultUserName not set to RobotUser' }"
+              - "$password = Get-ItemProperty $key -Name 'DefaultPassword' -ErrorAction SilentlyContinue"
+              - "if (!$password -or !$password.DefaultPassword) { throw 'FAIL: DefaultPassword not configured' }"
+              - "Write-Host '✓ Auto-login properly configured'"
+              - ""
+              - "# Test 6: Agent Syntax Validation"
+              - "Write-Host 'Test 6: Agent Syntax Validation...'"
+              - "try {"
+              - "  $syntaxCheck = & 'C:\\Program Files\\Python311\\python.exe' -m py_compile 'C:\\agent\\agent.py' 2>&1"
+              - "  if ($LASTEXITCODE -ne 0) { throw \"Syntax error: $syntaxCheck\" }"
+              - "  Write-Host '✓ Agent Python syntax is valid'"
+              - "} catch { throw \"FAIL: Agent syntax validation - $_\" }"
+              - ""
+              - "# Test 7: Agent Startup Test"
+              - "Write-Host 'Test 7: Agent Startup Test...'"
+              - "try {"
+              - "  Write-Host 'Starting agent in background...'"
+              - "  $agentJob = Start-Job -ScriptBlock {"
+              - "    Set-Location 'C:\\agent'"
+              - "    & 'C:\\Program Files\\Python311\\python.exe' 'agent.py'"
+              - "  }"
+              - "  Start-Sleep 10"
+              - "  Write-Host 'Testing agent health endpoint...'"
+              - "  $healthResponse = $null"
+              - "  for ($i = 1; $i -le 5; $i++) {"
+              - "    try {"
+              - "      $healthResponse = Invoke-WebRequest -Uri 'http://127.0.0.1:8000/health' -UseBasicParsing -TimeoutSec 3"
+              - "      break"
+              - "    } catch {"
+              - "      Start-Sleep 2"
+              - "    }"
+              - "  }"
+              - "  if (!$healthResponse -or $healthResponse.StatusCode -ne 200) {"
+              - "    throw 'Agent health endpoint not responding'"
+              - "  }"
+              - "  Write-Host '✓ Agent health endpoint working'"
+              - "  "
+              - "  # Test Screenshot Endpoint"
+              - "  Write-Host 'Testing screenshot endpoint...'"
+              - "  try {"
+              - "    $screenshotResponse = Invoke-WebRequest -Uri 'http://127.0.0.1:8000/screenshot' -UseBasicParsing -TimeoutSec 15"
+              - "    if ($screenshotResponse.StatusCode -eq 200 -and $screenshotResponse.RawContentLength -gt 1000) {"
+              - "      Write-Host \"✓ Screenshot endpoint working: $($screenshotResponse.RawContentLength) bytes\""
+              - "    } else {"
+              - "      throw \"Screenshot response invalid: Status=$($screenshotResponse.StatusCode), Size=$($screenshotResponse.RawContentLength)\""
+              - "    }"
+              - "  } catch {"
+              - "    throw \"Screenshot endpoint failed: $_\""
+              - "  }"
+              - "  "
+              - "  Write-Host 'Stopping test agent...'"
+              - "  Stop-Job $agentJob -Force"
+              - "  Remove-Job $agentJob -Force"
+              - "} catch {"
+              - "  Write-Host 'Cleaning up failed agent test...'"
+              - "  Get-Job | Stop-Job -Force"
+              - "  Get-Job | Remove-Job -Force"
+              - "  Get-Process -Name python -ErrorAction SilentlyContinue | Stop-Process -Force"
+              - "  throw \"FAIL: Agent startup test - $_\""
+              - "}"
+              - ""
+              - "Write-Host '=== ALL VALIDATION TESTS PASSED ==='"
+              - "Write-Host '✓ Python 3.11 installed and working'"
+              - "Write-Host '✓ All required packages available'"
+              - "Write-Host '✓ Agent file created and valid'"
+              - "Write-Host '✓ RobotUser created with proper permissions'"
+              - "Write-Host '✓ Auto-login configured correctly'"
+              - "Write-Host '✓ Agent starts and responds to health checks'"
+              - "Write-Host '✓ Screenshot capture working'"
+              - "Write-Host 'AMI is ready for production use!'"
+  COMP
+}
+
+resource "aws_imagebuilder_image_recipe" "win_recipe" {
+  count        = local.use_override_ami ? 0 : 1
+  name         = "${var.project}-recipe"
+  version      = "1.0.5"
+  parent_image = data.aws_ssm_parameter.parent_win_ami.value
+
+  component {
+    component_arn = aws_imagebuilder_component.desktop_bootstrap[0].arn
+  }
+
+  user_data_base64 = base64encode(<<-USERDATA
+    <powershell>
+    Write-Host "Starting SSM Agent configuration..."
+    Stop-Service -Name "AmazonSSMAgent" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 10
+    Start-Service -Name "AmazonSSMAgent"
+    Start-Sleep -Seconds 60
+    Write-Host "SSM Agent initialization complete"
+    </powershell>
+    USERDATA
+  )
+
+  block_device_mapping {
+    device_name = "/dev/sda1"
+    ebs {
+      volume_size           = 30
+      volume_type           = "gp3"
+      delete_on_termination = true
+      encrypted             = true
+    }
+  }
+}
+
+resource "aws_imagebuilder_infrastructure_configuration" "win_infra" {
+  count                         = local.use_override_ami ? 0 : 1
+  name                          = "${var.project}-infra"
+  instance_types                = ["m6i.xlarge"]
+  subnet_id                     = aws_subnet.public.id
+  security_group_ids            = [aws_security_group.windows.id]
+  instance_profile_name         = aws_iam_instance_profile.imgb_instance.name
+  terminate_instance_on_failure = true
+  key_pair                      = var.key_name
+  
+  logging {
+    s3_logs {
+      s3_bucket_name = "orgo-ai-tfe-state"
+      s3_key_prefix  = "imagebuilder-logs/"
+    }
+  }
+}
+
+resource "aws_imagebuilder_distribution_configuration" "win_dist" {
+  count = local.use_override_ami ? 0 : 1
+  name  = "${var.project}-dist"
+
+  distribution {
+    ami_distribution_configuration {
+      name               = "${var.project}-ami-{{ imagebuilder:buildDate }}"
+      description        = "Windows AMI for ${var.project}"
+      target_account_ids = [data.aws_caller_identity.current.account_id]
+    }
+    region = var.region
+  }
+}
+
+data "aws_caller_identity" "current" {}
+
+locals {
+  use_override_ami = length(var.ami_id_override) > 0
+}
+
+resource "aws_imagebuilder_image" "win_image" {
+  count                             = local.use_override_ami ? 0 : 1
+  image_recipe_arn                  = aws_imagebuilder_image_recipe.win_recipe[0].arn
+  infrastructure_configuration_arn = aws_imagebuilder_infrastructure_configuration.win_infra[0].arn
+  distribution_configuration_arn   = aws_imagebuilder_distribution_configuration.win_dist[0].arn
+  enhanced_image_metadata_enabled  = true
+  
+  image_tests_configuration {
+    image_tests_enabled = true
+    timeout_minutes     = 90
+  }
+  
+  tags = { Name = "${var.project}-ami" }
+}
+
+locals {
+  ami_id = local.use_override_ami ? var.ami_id_override : tolist(aws_imagebuilder_image.win_image[0].output_resources[0].amis)[0].image
+}

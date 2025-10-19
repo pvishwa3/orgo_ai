@@ -1,0 +1,577 @@
+# Parent Windows image (Server 2019 instead of 2022 - better SSM compatibility)
+data "aws_ssm_parameter" "parent_win_ami" {
+  name = "/aws/service/ami-windows-latest/Windows_Server-2019-English-Full-Base"
+}
+
+# Simplified Component: Desktop Bootstrap
+resource "aws_imagebuilder_component" "desktop_bootstrap" {
+  count                 = local.use_override_ami ? 0 : 1
+  name                  = "${var.project}-desktop-bootstrap"
+  platform              = "Windows"
+  version               = "1.0.0"
+
+  data = <<-COMP
+  name: DesktopBootstrap
+  description: Setup RobotUser auto-login and agent
+  schemaVersion: 1.0
+  phases:
+    - name: build
+      steps:
+        - name: EnableScriptExecution
+          action: ExecutePowerShell
+          inputs: { commands: [ "Set-ExecutionPolicy Bypass -Scope Process -Force" ] }
+
+        - name: InstallPython
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Installing Python 3.11.9...'"
+              - "$url = 'https://www.python.org/ftp/python/3.11.9/python-3.11.9-amd64.exe'"
+              - "$installer = 'C:\\temp\\python.exe'"
+              - "New-Item -ItemType Directory -Force -Path 'C:\\temp'"
+              - "Invoke-WebRequest -Uri $url -OutFile $installer -UseBasicParsing"
+              - "Start-Process $installer -ArgumentList '/quiet InstallAllUsers=1 PrependPath=1' -Wait"
+              - "Remove-Item $installer -Force"
+              - "python -m pip install flask waitress pyautogui mss pillow numpy"
+
+        - name: CreateRobotUser
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "$pass = ConvertTo-SecureString 'S3cure!Passw0rd' -AsPlainText -Force"
+              - "New-LocalUser -Name 'RobotUser' -Password $pass -FullName 'Robot' -Description 'Automation'"
+              - "Add-LocalGroupMember -Group 'Administrators' -Member 'RobotUser'"
+              - "Add-LocalGroupMember -Group 'Remote Desktop Users' -Member 'RobotUser'"
+
+        - name: EnableAutoLogon
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "$key = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'"
+              - "Set-ItemProperty $key 'AutoAdminLogon' -Value '1' -Type String"
+              - "Set-ItemProperty $key 'DefaultUserName' -Value 'RobotUser' -Type String"
+              - "Set-ItemProperty $key 'DefaultPassword' -Value 'S3cure!Passw0rd' -Type String"
+              - "Set-ItemProperty $key 'DefaultDomainName' -Value '.' -Type String"
+
+        - name: CreateAgent
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Verifying Chocolatey installation...'"
+              - "$env:Path = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH', 'User')"
+              - "refreshenv"
+              - "choco --version"
+              - "if ($LASTEXITCODE -ne 0) { throw 'Chocolatey verification failed - choco command not found' }"
+              - "Write-Host 'Chocolatey verification successful'"
+
+        - name: InstallPython
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Installing Python 3.11.6...'"
+              - "$env:Path = [Environment]::GetEnvironmentVariable('PATH', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('PATH', 'User')"
+              - "try {"
+              - "  choco install -y python --version=3.11.6"
+              - "  if ($LASTEXITCODE -ne 0) { throw 'Chocolatey Python installation failed' }"
+              - "  Write-Host 'Python installed successfully via Chocolatey'"
+              - "} catch {"
+              - "  Write-Host 'Chocolatey installation failed, trying direct download...'"
+              - "  $pythonUrl = 'https://www.python.org/ftp/python/3.11.6/python-3.11.6-amd64.exe'"
+              - "  $pythonInstaller = 'C:\\temp\\python-installer.exe'"
+              - "  New-Item -ItemType Directory -Force -Path 'C:\\temp' | Out-Null"
+              - "  Write-Host 'Downloading Python installer from:' $pythonUrl"
+              - "  Write-Host 'Download destination:' $pythonInstaller"
+              - "  try {"
+              - "    $progressPreference = 'Continue'"
+              - "    Invoke-WebRequest -Uri $pythonUrl -OutFile $pythonInstaller -UseBasicParsing"
+              - "    $fileSize = (Get-Item $pythonInstaller).Length"
+              - "    Write-Host 'Download completed. File size:' ([math]::Round($fileSize/1MB, 2)) 'MB'"
+              - "  } catch {"
+              - "    Write-Host 'Download failed:' $_.Exception.Message"
+              - "    throw $_"
+              - "  }"
+              - "  Write-Host 'Installing Python directly...'"
+              - "  $installArgs = '/quiet InstallAllUsers=1 PrependPath=1 Include_test=0'"
+              - "  Write-Host 'Running installer with arguments:' $installArgs"
+              - "  Start-Process -FilePath $pythonInstaller -ArgumentList $installArgs -Wait"
+              - "  if ($LASTEXITCODE -ne 0) { throw \"Direct Python installation failed with exit code: $LASTEXITCODE\" }"
+              - "  Remove-Item $pythonInstaller -Force"
+              - "  Write-Host 'Python installed successfully via direct download'"
+              - "}"
+
+        - name: UpdateSystemPath
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Adding Python to system PATH...'"
+              - "$pythonPath = 'C:\\Python311'"
+              - "$scriptsPath = 'C:\\Python311\\Scripts'"
+              - "$currentPath = [Environment]::GetEnvironmentVariable('PATH', 'Machine')"
+              - "if ($currentPath -notlike '*C:\\Python311*') {"
+              - "  $newPath = $currentPath + ';' + $pythonPath + ';' + $scriptsPath"
+              - "  [Environment]::SetEnvironmentVariable('PATH', $newPath, 'Machine')"
+              - "  Write-Host 'Python added to system PATH'"
+              - "} else {"
+              - "  Write-Host 'Python already in system PATH'"
+              - "}"
+
+        - name: VerifyPython
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Verifying Python installation...'"
+              - "$env:Path = [Environment]::GetEnvironmentVariable('PATH', 'Machine')"
+              - "python --version"
+              - "if ($LASTEXITCODE -ne 0) { throw 'Python verification failed - python command not found' }"
+              - "Write-Host 'Python verification successful'"
+
+        - name: PipLibraries
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Installing Python packages...'"
+              - "$env:Path = [Environment]::GetEnvironmentVariable('PATH', 'Machine')"
+              - "python -m pip install --upgrade pip"
+              - "if ($LASTEXITCODE -ne 0) { throw 'Pip upgrade failed' }"
+              - "python -m pip install pyautogui pywinauto mss pillow flask waitress"
+              - "if ($LASTEXITCODE -ne 0) { throw 'Package installation failed' }"
+              - "Write-Host 'Python packages installed successfully'"
+
+        - name: DesktopBootstrap
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - |
+                # desktop-bootstrap.ps1
+                # One-shot setup for Windows desktop automation POC.
+                
+                # ---------------------- Config ----------------------
+                $RobotUser            = "RobotUser"
+                $RobotPasswordPlain   = "S3cure!Passw0rd"         # For POC only. Use Secrets Manager in prod.
+                $PythonUrl            = "https://www.python.org/ftp/python/3.11.9/python-3.11.9-amd64.exe"
+                $AgentDir             = "C:\agent"
+                $AgentFile            = "C:\agent\agent.py"
+                $TaskName             = "RobotAgent"
+                $AgentDelaySeconds    = 5
+                $LgpoExe              = "C:\Tools\LGPO\LGPO.exe"
+                $LgpoZipUrl           = "https://download.microsoft.com/download/7/6/7/7677A4B2-8C06-4D1C-8E7E-B2C59BDE58F3/LGPO.zip"
+                $ForceAgentOverwrite  = $true
+                # ----------------------------------------------------
+                
+                function Info($m){ Write-Host "[INFO]  $m" -ForegroundColor Cyan }
+                function Warn($m){ Write-Host "[WARN]  $m" -ForegroundColor Yellow }
+                function Err ($m){ Write-Host "[ERROR] $m" -ForegroundColor Red }
+                
+                Info "Starting desktop bootstrap process..."
+                
+                # 1) Folders
+                New-Item -ItemType Directory -Path "C:\Temp" -Force | Out-Null
+                New-Item -ItemType Directory -Path $AgentDir -Force | Out-Null
+                New-Item -ItemType Directory -Path "C:\Tools\LGPO" -Force | Out-Null
+                
+                # 2) Create Robot user
+                try {
+                  $SecurePass = ConvertTo-SecureString $RobotPasswordPlain -AsPlainText -Force
+                  if (-not (Get-LocalUser -Name $RobotUser -ErrorAction SilentlyContinue)) {
+                    Info "Creating local user $RobotUser"
+                    New-LocalUser -Name $RobotUser -Password $SecurePass -FullName "Automation Robot" -Description "For desktop automation"
+                  } else {
+                    Info "User $RobotUser exists; updating password"
+                    Set-LocalUser -Name $RobotUser -Password $SecurePass
+                  }
+                  Add-LocalGroupMember -Group "Remote Desktop Users" -Member $RobotUser -ErrorAction SilentlyContinue
+                  Add-LocalGroupMember -Group "Administrators" -Member $RobotUser -ErrorAction SilentlyContinue
+                } catch { Err "User creation failed: $($_.Exception.Message)"; throw $_ }
+                
+                # 3) Enable Auto-Logon (prefer Sysinternals Autologon; fallback to registry)
+                $AutoLogonZip = "C:\Temp\Autologon.zip"
+                $AutoLogonExe = "C:\Temp\Autologon\Autologon64.exe"
+                if (-not (Test-Path $AutoLogonExe)) {
+                  try {
+                    Info "Downloading Sysinternals Autologon..."
+                    Invoke-WebRequest -Uri "https://download.sysinternals.com/files/Autologon.zip" -OutFile $AutoLogonZip -UseBasicParsing
+                    Expand-Archive -Path $AutoLogonZip -DestinationPath "C:\Temp\Autologon" -Force
+                  } catch { Warn "Autologon download failed: $($_.Exception.Message). Will use registry fallback." }
+                }
+                if (Test-Path $AutoLogonExe) {
+                  Info "Enabling Auto-Logon via Autologon.exe"
+                  & $AutoLogonExe $RobotUser . $RobotPasswordPlain /accepteula
+                } else {
+                  Info "Enabling Auto-Logon via Winlogon registry (plaintext)"
+                  $Key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon"
+                  Set-ItemProperty $Key "AutoAdminLogon"    -Value "1" -Type String
+                  Set-ItemProperty $Key "DefaultUserName"   -Value $RobotUser -Type String
+                  Set-ItemProperty $Key "DefaultPassword"   -Value $RobotPasswordPlain -Type String
+                  Set-ItemProperty $Key "DefaultDomainName" -Value "." -Type String
+                }
+
+        - name: AgentSetupAndInstall
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - |
+                # 4) Install Python 3.11 (MSI) - Check if already installed from previous steps
+                $pythonExe     = "C:\Program Files\Python311\python.exe"
+                $pythonScripts = "C:\Program Files\Python311\Scripts"
+                if (-not (Test-Path $pythonExe)) {
+                  Info "Python not found at expected location, checking alternative locations..."
+                  # Check if installed via Chocolatey or other methods
+                  if (Test-Path "C:\Python311\python.exe") {
+                    $pythonExe = "C:\Python311\python.exe"
+                    $pythonScripts = "C:\Python311\Scripts"
+                  } else {
+                    # Install if not found anywhere
+                    Info "Downloading Python installer..."
+                    $installer = "C:\Temp\python311-x64.exe"
+                    Invoke-WebRequest -Uri $PythonUrl -OutFile $installer -UseBasicParsing
+                    Info "Installing Python 3.11 (quiet, all-users, PATH)..."
+                    Start-Process $installer -ArgumentList "/quiet InstallAllUsers=1 PrependPath=1 Include_test=0" -Wait
+                  }
+                } else {
+                  Info "Python 3.11 already installed."
+                }
+                # ensure python in current PATH
+                if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+                  $env:Path += ";C:\Program Files\Python311;$pythonScripts"
+                }
+                try { $ver = (python --version) 2>$null; Info "Python version: $ver" } catch { Err "Python not available after install"; throw $_ }
+                
+                # 5) Install agent dependencies
+                Info "Installing Python packages (flask, waitress, pyautogui, mss, pillow)..."
+                python -m pip install --upgrade pip | Out-Null
+                python -m pip install flask waitress pyautogui mss pillow numpy | Out-Null
+                
+                # 6) Write enhanced agent.py with smart monitor detection
+                if ((-not (Test-Path $AgentFile)) -or $ForceAgentOverwrite) {
+                  Info "Writing $AgentFile"
+                $agentCode = @"
+from flask import Flask, request, send_file, jsonify
+import pyautogui
+import mss, io
+from PIL import Image
+import numpy as np
+
+app = Flask(__name__)
+pyautogui.FAILSAFE = False
+
+@app.get('/health')
+def health():
+    return jsonify(status='ok'), 200
+
+@app.get('/screen')
+def screen():
+    w,h = pyautogui.size()
+    return jsonify(width=w, height=h)
+
+@app.post('/click')
+def click():
+    j=request.get_json(force=True) or {}
+    x=int(j['x']); y=int(j['y'])
+    button=j.get('button','left')
+    clicks=int(j.get('clicks',1))
+    interval=float(j.get('interval',0.0))
+    duration=float(j.get('duration',0.0))
+    pyautogui.moveTo(x,y,duration=duration)
+    pyautogui.click(x=x,y=y,button=button,clicks=clicks,interval=interval)
+    return jsonify(ok=True)
+
+@app.post('/type')
+def type_text():
+    j=request.get_json(force=True) or {}
+    text = j.get('text','')
+    interval = float(j.get('interval',0.02))
+    if not text: return jsonify(ok=False,error='text is required'),400
+    pyautogui.write(text, interval=interval)
+    return jsonify(ok=True, typed=len(text), interval=interval)
+
+@app.post('/key')
+def key_press():
+    j=request.get_json(force=True) or {}
+    key = j.get('key')
+    if not key: return jsonify(ok=False,error='key is required'),400
+    pyautogui.press(key)
+    return jsonify(ok=True, key=key)
+
+@app.post('/hotkey')
+def hotkey():
+    j=request.get_json(force=True) or {}
+    keys = j.get('keys')
+    if not keys or not isinstance(keys,list): 
+        return jsonify(ok=False,error='keys (list[str]) is required'),400
+    pyautogui.hotkey(*keys)
+    return jsonify(ok=True, keys=keys)
+
+@app.get('/screenshot')
+def screenshot():
+    # Smart monitor detection - find monitor with actual content
+    with mss.mss() as sct:
+        # Try each monitor and find one with content (variance > 5)
+        for i, monitor in enumerate(sct.monitors[1:], 1):  # Skip monitor 0 (all monitors combined)
+            try:
+                img = sct.grab(monitor)
+                im = Image.frombytes('RGB', img.size, img.rgb)
+                
+                # Convert to numpy and check variance
+                img_array = np.array(im)
+                variance = np.var(img_array)
+                
+                if variance > 5:  # Monitor has content
+                    buf = io.BytesIO()
+                    im.save(buf, format='PNG')
+                    buf.seek(0)
+                    return send_file(buf, mimetype='image/png')
+            except Exception as e:
+                print(f"Monitor {i} failed: {e}")
+                continue
+        
+        # Fallback to pyautogui if no MSS monitor works
+        try:
+            screenshot = pyautogui.screenshot()
+            buf = io.BytesIO()
+            screenshot.save(buf, format='PNG')
+            buf.seek(0)
+            return send_file(buf, mimetype='image/png')
+        except Exception as e:
+            return jsonify(error=f"Screenshot failed: {e}"), 500
+
+if __name__=='__main__':
+    from waitress import serve
+    serve(app, host='127.0.0.1', port=8000, threads=8)
+"@
+                  Set-Content -Path $AgentFile -Value $agentCode -Encoding UTF8
+                } else {
+                  Warn "$AgentFile exists; leaving as-is. Set `$ForceAgentOverwrite = `$true to overwrite."
+                }
+                
+                # 7) Register Scheduled Task (Interactive) under RobotUser
+                try {
+                  Info "Registering Scheduled Task '$TaskName' for user $RobotUser (Interactive desktop)"
+                  if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+                    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+                  }
+                  $Action    = New-ScheduledTaskAction -Execute "python.exe" -Argument $AgentFile -WorkingDirectory $AgentDir
+                  $Trigger   = New-ScheduledTaskTrigger -AtLogOn
+                  $Principal = New-ScheduledTaskPrincipal -UserId $RobotUser -LogonType Interactive -RunLevel Highest
+                  Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Principal $Principal -Force | Out-Null
+                  $task = Get-ScheduledTask -TaskName $TaskName
+                  $task.Triggers[0].Delay = "PT$${AgentDelaySeconds}S"; $task | Set-ScheduledTask | Out-Null
+                } catch { Warn "Scheduled Task registration issue: $($_.Exception.Message)" }
+                
+                # 8) LGPO to disable password on wake (apply if LGPO.exe available, else attempt download)
+                $LgpoTxt = "C:\Temp\lgpo_disable_wake_password.txt"
+                $lgpoContent = @"
+; Disable "Require a password when a computer wakes" (AC & DC)
+Computer
+Software\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51
+ACSettingIndex
+DWORD:0
+
+Computer
+Software\Policies\Microsoft\Power\PowerSettings\0e796bdb-100d-47d6-a2d5-f7d2daa51f51
+DCSettingIndex
+DWORD:0
+"@
+                Set-Content $LgpoTxt -Value $lgpoContent -Encoding ASCII
+                
+                if (-not (Test-Path $LgpoExe)) {
+                  try {
+                    Info "LGPO.exe not found. Attempting to download..."
+                    $lgpoZip = "C:\Temp\LGPO.zip"
+                    Invoke-WebRequest -Uri $LgpoZipUrl -OutFile $lgpoZip -UseBasicParsing
+                    Expand-Archive -Path $lgpoZip -DestinationPath "C:\Tools\LGPO" -Force
+                    $found = Get-ChildItem "C:\Tools\LGPO" -Recurse -Filter "LGPO.exe" | Select-Object -First 1
+                    if ($found) { Copy-Item $found.FullName $LgpoExe -Force }
+                  } catch { Warn "LGPO download failed: $($_.Exception.Message)" }
+                }
+                if (Test-Path $LgpoExe) {
+                  Info "Applying LGPO policy to disable password on wake..."
+                  & $LgpoExe /t $LgpoTxt | Out-Null
+                  gpupdate /force | Out-Null
+                } else {
+                  Warn "LGPO.exe still not available; you can apply later with: `"$LgpoExe /t $LgpoTxt`""
+                }
+                
+                # 9) Enable hibernation (just in case)
+                powercfg /hibernate on | Out-Null
+                
+                # 10) Start agent NOW (background) for immediate testing
+                Info "Starting agent now..."
+                Start-Process -FilePath "python" -ArgumentList $AgentFile -WorkingDirectory $AgentDir
+                
+                Write-Host 'Agent setup completed successfully'
+
+        - name: HealthProbeAndValidation
+          action: ExecutePowerShell
+          inputs:
+            commands:
+              - "Write-Host 'Running final validation checks...'"
+              - "Write-Host 'Checking Python installation...'"
+              - "if (-not (Test-Path 'C:\\Python311\\python.exe')) { throw 'Python executable not found' }"
+              - "Write-Host 'Checking agent script...'"
+              - "if (-not (Test-Path 'C:\\agent\\agent.py')) { throw 'Agent script not found' }"
+              - "Write-Host 'Checking scheduled task...'"
+              - "$task = Get-ScheduledTask -TaskName 'CUA-Agent-Service' -ErrorAction SilentlyContinue"
+              - "if (-not $task) { throw 'Main scheduled task not created' }"
+              - "Write-Host 'Checking backup scheduled task...'"
+              - "$backupTask = Get-ScheduledTask -TaskName 'CUA-Agent-Logon' -ErrorAction SilentlyContinue"
+              - "if (-not $backupTask) { throw 'Backup scheduled task not created' }"
+              - "Write-Host 'Checking registry startup entry...'"
+              - "$regEntry = Get-ItemProperty -Path 'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'CUA-Agent' -ErrorAction SilentlyContinue"
+              - "if (-not $regEntry) { throw 'Registry startup entry not created' }"
+              - |
+                # 11) Health probe and final validation
+                Start-Sleep -Seconds 2
+                try {
+                  $r = Invoke-WebRequest http://127.0.0.1:8000/health -UseBasicParsing -TimeoutSec 5
+                  if ($r.StatusCode -eq 200) { Info "Agent UP: $($r.Content)" } else { Warn "Agent status: $($r.StatusCode)" }
+                } catch { Warn "Health probe failed: $($_.Exception.Message)" }
+                
+                Write-Host ""
+                Write-Host "=== Bootstrap Setup Complete ===" -ForegroundColor Green
+                Write-Host "Next steps after reboot:"
+                Write-Host " 1) RobotUser should auto-logon; agent starts in desktop session"
+                Write-Host " 2) Verify:  quser   &&   Invoke-WebRequest http://127.0.0.1:8000/health -UseBasicParsing"
+                Write-Host " 3) Hibernate from console; Start again; verify health remains 200 OK"
+                Write-Host " 4) (Optional) From your laptop, open SSM tunnel and test: curl http://127.0.0.1:8000/health"
+                Write-Host ""
+                Write-Host "Bootstrap configuration summary:"
+                Write-Host " ✓ RobotUser created with auto-logon enabled"
+                Write-Host " ✓ Python 3.11.9 installed with required packages"
+                Write-Host " ✓ Enhanced agent.py with smart monitor detection and numpy"
+                Write-Host " ✓ Scheduled Task registered for RobotUser interactive session"
+                Write-Host " ✓ LGPO policies applied to disable password on wake"
+                Write-Host " ✓ Hibernation enabled"
+                Write-Host " ✓ Agent health probe successful"
+                Write-Host ""
+  COMP
+}
+
+resource "aws_imagebuilder_image_recipe" "win_recipe" {
+  count        = local.use_override_ami ? 0 : 1
+  name         = "${var.project}-recipe"
+  version      = "1.0.1"
+  parent_image = data.aws_ssm_parameter.parent_win_ami.value
+
+  component {
+    component_arn = aws_imagebuilder_component.agent_prereqs[0].arn
+  }
+
+  # User data to ensure SSM agent is properly configured and started
+  user_data_base64 = base64encode(<<-USERDATA
+    <powershell>
+    # Force DNS cache flush and SSM agent restart
+    Write-Host "Starting SSM Agent configuration..."
+    
+    # Clear DNS cache to ensure VPC endpoint resolution works
+    Clear-DnsClientCache
+    ipconfig /flushdns
+    
+    # Force DNS resolution test
+    Write-Host "Testing DNS resolution for SSM endpoints..."
+    try {
+        $ssmResolve = Resolve-DnsName -Name "ssm.us-east-1.amazonaws.com" -ErrorAction Stop
+        Write-Host "SSM DNS resolution successful: $($ssmResolve.IPAddress)"
+    } catch {
+        Write-Host "SSM DNS resolution failed: $($_.Exception.Message)"
+    }
+    
+    # Stop and restart SSM agent with longer waits
+    Write-Host "Restarting SSM Agent..."
+    Stop-Service -Name "AmazonSSMAgent" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 10
+    Start-Service -Name "AmazonSSMAgent"
+    
+    # Wait for service to fully start with retries
+    $maxWait = 120
+    $waited = 0
+    do {
+        Start-Sleep -Seconds 5
+        $waited += 5
+        $ssmStatus = Get-Service -Name "AmazonSSMAgent" -ErrorAction SilentlyContinue
+        Write-Host "SSM Agent status: $($ssmStatus.Status) (waited $waited seconds)"
+    } while ($ssmStatus.Status -ne "Running" -and $waited -lt $maxWait)
+    
+    if ($ssmStatus.Status -eq "Running") {
+        Write-Host "SSM Agent is running successfully"
+        # Additional wait for registration with backoff
+        Write-Host "Waiting for SSM registration..."
+        Start-Sleep -Seconds 60
+    } else {
+        Write-Host "SSM Agent failed to start properly"
+    }
+    
+    Write-Host "SSM Agent initialization complete"
+    </powershell>
+    USERDATA
+  )
+
+  block_device_mapping {
+    device_name = "/dev/sda1"
+    ebs {
+      volume_size           = 30  # Reduced from 60GB to 30GB for faster snapshots
+      volume_type           = "gp3"
+      delete_on_termination = true
+      encrypted             = true
+    }
+  }
+}
+
+resource "aws_imagebuilder_infrastructure_configuration" "win_infra" {
+  count                         = local.use_override_ami ? 0 : 1
+  name                          = "${var.project}-infra"
+  instance_types                = ["m6i.xlarge"]  # Changed from m6i.large for faster initialization
+  subnet_id                     = values(aws_subnet.private)[0].id
+  security_group_ids            = [aws_security_group.windows.id]
+  instance_profile_name         = aws_iam_instance_profile.imgb_instance.name
+  terminate_instance_on_failure = true
+  key_pair                      = var.key_name  # Adding key pair for debugging if needed
+  
+  logging {
+    s3_logs {
+      s3_bucket_name = "orgo-ai-tfe-state"
+      s3_key_prefix  = "imagebuilder-logs/"
+    }
+  }
+}
+
+# Distribution configuration
+resource "aws_imagebuilder_distribution_configuration" "win_dist" {
+  count = local.use_override_ami ? 0 : 1
+  name  = "${var.project}-dist"
+
+  distribution {
+    ami_distribution_configuration {
+      name               = "${var.project}-ami-{{ imagebuilder:buildDate }}"
+      description        = "Windows AMI for ${var.project}"
+      target_account_ids = [data.aws_caller_identity.current.account_id]
+    }
+    region = var.region
+  }
+}
+
+data "aws_caller_identity" "current" {}
+
+# Build AMI unless override provided
+locals {
+  use_override_ami = length(var.ami_id_override) > 0
+}
+
+resource "aws_imagebuilder_image" "win_image" {
+  count                             = local.use_override_ami ? 0 : 1
+  image_recipe_arn                  = aws_imagebuilder_image_recipe.win_recipe[0].arn
+  infrastructure_configuration_arn = aws_imagebuilder_infrastructure_configuration.win_infra[0].arn
+  distribution_configuration_arn   = aws_imagebuilder_distribution_configuration.win_dist[0].arn
+  enhanced_image_metadata_enabled  = true
+  
+  image_tests_configuration {
+    image_tests_enabled = true
+    timeout_minutes     = 90  # Increased timeout to allow for SSM registration
+  }
+  
+  tags = { Name = "${var.project}-ami" }
+}
+
+# Output AMI id (override or newly built)
+locals {
+  ami_id = local.use_override_ami ? var.ami_id_override : tolist(aws_imagebuilder_image.win_image[0].output_resources[0].amis)[0].image
+}

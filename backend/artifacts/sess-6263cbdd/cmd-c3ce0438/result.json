@@ -1,0 +1,16 @@
+{
+  "session_id": "sess-6263cbdd",
+  "command_id": "cmd-c3ce0438",
+  "status": "FAILED",
+  "summary": "Adapter error: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))",
+  "metrics": {
+    "steps": 0,
+    "duration_secs": 0,
+    "avg_action_latency_ms": 0,
+    "ttfi_secs": 0
+  },
+  "artifacts": {},
+  "errors": [
+    "('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))"
+  ]
+}

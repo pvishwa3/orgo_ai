@@ -1,0 +1,15 @@
+{
+  "session_id": "sess-2b3750d1",
+  "command_id": "cmd-6b74d209",
+  "status": "SUCCEEDED",
+  "summary": "LLM computer-use (click+screenshot only) for: \"Press Windows key + R to open Run dialog, type notepad and press Enter. Once Notepad opens, click in the text area.\"",
+  "metrics": {
+    "steps": 2,
+    "duration_secs": 17
+  },
+  "artifacts": {
+    "transcript_path": "artifacts/sess-2b3750d1/cmd-6b74d209/transcript.json",
+    "last_screenshot_path": "artifacts/sess-2b3750d1/cmd-6b74d209/final.png"
+  },
+  "errors": []
+}

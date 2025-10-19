@@ -1,0 +1,24 @@
+{
+    "logStreams": [
+        {
+            "logStreamName": "1.0.0/2",
+            "creationTime": 1759587450422,
+            "firstEventTimestamp": 1759587449809,
+            "lastEventTimestamp": 1759587449809,
+            "lastIngestionTime": 1759587450431,
+            "uploadSequenceToken": "49039859646601343612155262888146617264881011962353440880",
+            "arn": "arn:aws:logs:us-east-1:924559848612:log-group:/aws/imagebuilder/win-cua-poc-recipe:log-stream:1.0.0/2",
+            "storedBytes": 0
+        },
+        {
+            "logStreamName": "1.0.0/1",
+            "creationTime": 1759586201323,
+            "firstEventTimestamp": 1759586182605,
+            "lastEventTimestamp": 1759587020691,
+            "lastIngestionTime": 1759587020695,
+            "uploadSequenceToken": "49039859646600772395033266261539060486202537719280851028",
+            "arn": "arn:aws:logs:us-east-1:924559848612:log-group:/aws/imagebuilder/win-cua-poc-recipe:log-stream:1.0.0/1",
+            "storedBytes": 0
+        }
+    ]
+}

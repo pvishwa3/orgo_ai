@@ -1,0 +1,1 @@
+# Terraform configuration moved to backend.tf to avoid duplication
